@@ -1,0 +1,89 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "starlette-paymos"
+version = "1.0.0"
+description = "Pure-ASGI streaming Paymos webhook verification middleware, route factory, HMAC-SHA256 signer, and RFC 9457 ProblemDetails helpers for Starlette and FastAPI"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+  { name = "Alex Volkov", email = "alex@paymos.io" },
+  { name = "Paymos Labs", email = "support@paymos.io" },
+]
+maintainers = [
+  { name = "Paymos Labs", email = "support@paymos.io" },
+]
+keywords = [
+  "starlette",
+  "fastapi",
+  "asgi",
+  "asyncio",
+  "paymos",
+  "payments",
+  "crypto",
+  "stablecoins",
+  "usdt",
+  "usdc",
+  "xaut",
+  "webhooks",
+  "hmac",
+  "middleware",
+  "fintech",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Framework :: AsyncIO",
+  "Framework :: FastAPI",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Financial and Insurance Industry",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Internet :: WWW/HTTP",
+  "Topic :: Office/Business :: Financial",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Typing :: Typed",
+]
+dependencies = [
+  "starlette>=0.36,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+  "httpx>=0.27.0",
+  "build>=1.2.1",
+  "twine>=6.1.0",
+]
+
+[project.urls]
+Homepage = "https://paymos.io/docs/webhooks/verify"
+Documentation = "https://paymos.io/docs/webhooks/verify"
+Repository = "https://github.com/Paymos-labs/starlette-paymos"
+Issues = "https://github.com/Paymos-labs/starlette-paymos/issues"
+Changelog = "https://github.com/Paymos-labs/starlette-paymos/blob/main/CHANGELOG.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["starlette_paymos"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/starlette_paymos",
+  "/tests",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+  "/SECURITY.md",
+  "/pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
