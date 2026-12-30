@@ -796,3 +796,150 @@ def test_webhook_tolerance_and_strict_json_edges() -> None:
     deep_json = '{"event_id":"ed","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":' + '{"a":' * 35 + "1" + "}" * 35 + "}"
     with pytest.raises(WebhookPayloadError):
         parse_webhook_event(deep_json, build_webhook_signature_header(secret, ts, deep_json), secret, now_seconds=ts)
+
+
+def test_asgi_explicit_prefix_environment_parity_before_replay_store() -> None:
+    """R10-A5-07: Enforce whsec_live_/whsec_test_ matched secret vs strict boolean data.is_test before replay_store.acquire."""
+
+    async def _run() -> None:
+        live_primary = "whsec_live_asgi_primary_1"
+        live_previous = "whsec_live_asgi_previous_0"
+        test_secret = "whsec_test_asgi_sandbox_1"
+        generic_secret = "whsec_generic_asgi_legacy_1"
+        now = 1700000000
+        downstream_hits: list[str] = []
+
+        async def downstream(scope: dict[str, Any], _receive: Any, send: Any) -> None:
+            ev: PaymosWebhookEvent = scope["state"]["paymos_webhook_event"]
+            downstream_hits.append(ev.event_id)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+        def _body(event_id: str, data: dict[str, Any]) -> bytes:
+            return json.dumps(
+                {
+                    "event_id": event_id,
+                    "event_type": "invoice.paid",
+                    "version": 1,
+                    "occurred_at": now,
+                    "data": data,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+
+        live_store = InMemoryReplayStore(max_entries=100, ttl_seconds=300.0)
+        mw_live = PaymosWebhookMiddleware(
+            downstream,
+            webhook_secret=live_primary,
+            previous_webhook_secret=live_previous,
+            paths=("/webhooks/paymos",),
+            replay_store=live_store,
+            now_provider=lambda: now,
+        )
+
+        # 1. whsec_live_* rejects sandbox is_test=True (primary & rotated previous) with 403 BEFORE replay_store.acquire
+        sb_body = _body("evt_asgi_live_1", {"invoice_id": "inv_1", "is_test": True})
+        for sec in (live_primary, live_previous):
+            sig = build_webhook_signature_header(sec, now, sb_body).encode("ascii")
+            st, hdrs, resp_body, _ = await _run_asgi(
+                mw_live,
+                _http_scope(
+                    path="/webhooks/paymos",
+                    raw_path=b"/webhooks/paymos",
+                    headers=[(b"x-webhook-signature", sig)],
+                ),
+                [{"type": "http.request", "body": sb_body, "more_body": False}],
+            )
+            prob = _assert_problem_response(st, hdrs, resp_body, 403)
+            assert prob["code"] == "environment_mismatch"
+            assert sec not in resp_body.decode("utf-8")
+        assert await live_store.seen("evt_asgi_live_1") is False
+        assert downstream_hits == []
+
+        # 2. Matching is_test=False with same event_id succeeds and acquires replay slot
+        live_body = _body("evt_asgi_live_1", {"invoice_id": "inv_1", "is_test": False})
+        sig_prev = build_webhook_signature_header(live_previous, now, live_body).encode("ascii")
+        st_ok, _, _, _ = await _run_asgi(
+            mw_live,
+            _http_scope(
+                path="/webhooks/paymos",
+                raw_path=b"/webhooks/paymos",
+                headers=[(b"x-webhook-signature", sig_prev)],
+            ),
+            [{"type": "http.request", "body": live_body, "more_body": False}],
+        )
+        assert st_ok == 200
+        assert await live_store.seen("evt_asgi_live_1") is True
+        assert downstream_hits == ["evt_asgi_live_1"]
+
+        # 3. whsec_test_* rejects is_test=False and accepts is_test=True
+        test_store = InMemoryReplayStore(max_entries=100, ttl_seconds=300.0)
+        mw_test = PaymosWebhookMiddleware(
+            downstream,
+            webhook_secret=test_secret,
+            paths=("/webhooks/paymos",),
+            replay_store=test_store,
+            now_provider=lambda: now,
+        )
+        prod_body = _body("evt_asgi_test_1", {"invoice_id": "inv_2", "is_test": False})
+        st_t403, hdrs_t403, b_t403, _ = await _run_asgi(
+            mw_test,
+            _http_scope(
+                path="/webhooks/paymos",
+                raw_path=b"/webhooks/paymos",
+                headers=[(b"x-webhook-signature", build_webhook_signature_header(test_secret, now, prod_body).encode("ascii"))],
+            ),
+            [{"type": "http.request", "body": prod_body, "more_body": False}],
+        )
+        assert _assert_problem_response(st_t403, hdrs_t403, b_t403, 403)["code"] == "environment_mismatch"
+        assert await test_store.seen("evt_asgi_test_1") is False
+
+        test_ok_body = _body("evt_asgi_test_1", {"invoice_id": "inv_2", "is_test": True})
+        st_tok, _, _, _ = await _run_asgi(
+            mw_test,
+            _http_scope(
+                path="/webhooks/paymos",
+                raw_path=b"/webhooks/paymos",
+                headers=[(b"x-webhook-signature", build_webhook_signature_header(test_secret, now, test_ok_body).encode("ascii"))],
+            ),
+            [{"type": "http.request", "body": test_ok_body, "more_body": False}],
+        )
+        assert st_tok == 200
+        assert await test_store.seen("evt_asgi_test_1") is True
+
+        # 4. Mixed rotation (generic primary + whsec_live_ previous): generic stays backwards compatible
+        mixed_store = InMemoryReplayStore(max_entries=100, ttl_seconds=300.0)
+        mw_mixed = PaymosWebhookMiddleware(
+            downstream,
+            webhook_secret=generic_secret,
+            previous_webhook_secret=live_previous,
+            paths=("/webhooks/paymos",),
+            replay_store=mixed_store,
+            now_provider=lambda: now,
+        )
+        no_flag = _body("evt_asgi_mixed_1", {"invoice_id": "inv_3"})
+        st_m403, hdrs_m403, b_m403, _ = await _run_asgi(
+            mw_mixed,
+            _http_scope(
+                path="/webhooks/paymos",
+                raw_path=b"/webhooks/paymos",
+                headers=[(b"x-webhook-signature", build_webhook_signature_header(live_previous, now, no_flag).encode("ascii"))],
+            ),
+            [{"type": "http.request", "body": no_flag, "more_body": False}],
+        )
+        assert _assert_problem_response(st_m403, hdrs_m403, b_m403, 403)["code"] == "environment_mismatch"
+        assert await mixed_store.seen("evt_asgi_mixed_1") is False
+
+        st_mok, _, _, _ = await _run_asgi(
+            mw_mixed,
+            _http_scope(
+                path="/webhooks/paymos",
+                raw_path=b"/webhooks/paymos",
+                headers=[(b"x-webhook-signature", build_webhook_signature_header(generic_secret, now, no_flag).encode("ascii"))],
+            ),
+            [{"type": "http.request", "body": no_flag, "more_body": False}],
+        )
+        assert st_mok == 200
+        assert await mixed_store.seen("evt_asgi_mixed_1") is True
+
+    asyncio.run(_run())

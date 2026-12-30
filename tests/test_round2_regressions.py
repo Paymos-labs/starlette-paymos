@@ -369,3 +369,163 @@ def test_r3_m1_double_json_challenges_and_asymmetric_single_quote() -> None:
         assert "realm=" not in out, f"R3-M1 leaked realm= in {bad!r} -> {out!r}"
         assert REDACTED in out
 
+
+def test_r10_a5_07_non_boolean_missing_and_ambiguous_is_test_rejected_before_replay() -> None:
+    """R10-A5-07: Strict type(raw_is_test) is bool enforced in Starlette ASGI middleware before replay store."""
+    from starlette_paymos.webhook import (
+        WebhookEnvironmentMismatchError,
+        classify_webhook_secret_environment,
+        validate_webhook_secret_environment_parity,
+        verify_webhook_signature_with_matched_secrets,
+    )
+
+    assert classify_webhook_secret_environment("whsec_live_1") is False
+    assert classify_webhook_secret_environment("whsec_test_1") is True
+    assert classify_webhook_secret_environment("whsec_plain_1") is None
+
+    for bad_data in (
+        {},
+        {"is_test": None},
+        {"is_test": 1},
+        {"is_test": 0},
+        {"is_test": "true"},
+        {"is_test": "false"},
+        {"is_test": []},
+    ):
+        try:
+            validate_webhook_secret_environment_parity(bad_data, "whsec_live_r10")
+            raise AssertionError(f"Expected mismatch for {bad_data!r}")
+        except WebhookEnvironmentMismatchError:
+            pass
+        try:
+            validate_webhook_secret_environment_parity(bad_data, "whsec_test_r10")
+            raise AssertionError(f"Expected mismatch for {bad_data!r}")
+        except WebhookEnvironmentMismatchError:
+            pass
+
+    async def _run() -> None:
+        live_secret = "whsec_live_r10_st_1"
+        test_secret = "whsec_test_r10_st_2"
+        now = 1700000000
+        acquire_calls = 0
+        downstream_calls = 0
+
+        class _SpyReplayStore:
+            async def acquire(self, _event_id: str, ttl_seconds: float | None = None) -> bool:
+                nonlocal acquire_calls
+                acquire_calls += 1
+                return True
+
+            async def release(self, _event_id: str) -> None:
+                return
+
+        async def downstream(_scope: dict[str, Any], _receive: Any, send: Any) -> None:
+            nonlocal downstream_calls
+            downstream_calls += 1
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+        mw = PaymosWebhookMiddleware(
+            downstream,
+            webhook_secret=live_secret,
+            previous_webhook_secret=test_secret,
+            paths=("/webhooks/paymos",),
+            replay_store=_SpyReplayStore(),
+            now_provider=lambda: now,
+        )
+
+        async def _call(body: bytes, sig: str) -> tuple[int, dict[str, str], bytes]:
+            sent: list[dict[str, Any]] = []
+            delivered = False
+
+            async def receive() -> dict[str, Any]:
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(msg: dict[str, Any]) -> None:
+                sent.append(msg)
+
+            await mw(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "https",
+                    "path": "/webhooks/paymos",
+                    "raw_path": b"/webhooks/paymos",
+                    "query_string": b"",
+                    "headers": [(b"x-webhook-signature", sig.encode("ascii"))],
+                },
+                receive,
+                send,
+            )
+            start = next(m for m in sent if m.get("type") == "http.response.start")
+            hdrs = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in start.get("headers", [])}
+            raw_out = b"".join(m.get("body", b"") for m in sent if m.get("type") == "http.response.body")
+            return start["status"], hdrs, raw_out
+
+        bad_payload_datas: list[dict[str, Any]] = [
+            {"invoice_id": "inv_missing"},
+            {"invoice_id": "inv_none", "is_test": None},
+            {"invoice_id": "inv_1", "is_test": 1},
+            {"invoice_id": "inv_0", "is_test": 0},
+            {"invoice_id": "inv_str_t", "is_test": "true"},
+            {"invoice_id": "inv_str_f", "is_test": "false"},
+        ]
+        for idx, data in enumerate(bad_payload_datas):
+            body = json.dumps(
+                {
+                    "event_id": f"evt_st_r10_{idx}",
+                    "event_type": "invoice.paid",
+                    "version": 1,
+                    "occurred_at": now,
+                    "data": data,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            for sec in (live_secret, test_secret):
+                sig = build_webhook_signature_header(sec, now, body)
+                st, hdrs, raw_out = await _call(body, sig)
+                assert st == 403
+                assert hdrs["content-type"] == "application/problem+json; charset=utf-8"
+                assert hdrs["x-content-type-options"] == "nosniff"
+                assert hdrs["cache-control"] == "no-store"
+                assert sec not in raw_out.decode("utf-8")
+                prob = json.loads(raw_out.decode("utf-8"))
+                assert prob["code"] == "environment_mismatch"
+                assert prob["status"] == 403
+
+        # Dual-v1 matching BOTH whsec_live_* and whsec_test_* fails closed 403
+        dual_body = json.dumps(
+            {
+                "event_id": "evt_st_dual_ambig",
+                "event_type": "invoice.paid",
+                "version": 1,
+                "occurred_at": now,
+                "data": {"invoice_id": "inv_dual", "is_test": False},
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        dual_sig = build_webhook_signature_header(live_secret, now, dual_body, secondary_secret=test_secret)
+        res_dual, matched_dual = verify_webhook_signature_with_matched_secrets(
+            dual_body,
+            dual_sig,
+            live_secret,
+            previous_webhook_secret=test_secret,
+            now_seconds=now,
+        )
+        assert res_dual.valid is True
+        assert set(matched_dual) == {live_secret, test_secret}
+        st_dual, _, out_dual = await _call(dual_body, dual_sig)
+        assert st_dual == 403
+        assert json.loads(out_dual.decode("utf-8"))["code"] == "environment_mismatch"
+
+        assert acquire_calls == 0
+        assert downstream_calls == 0
+
+    asyncio.run(_run())
+

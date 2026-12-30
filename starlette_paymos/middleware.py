@@ -71,7 +71,8 @@ from .webhook import (
     is_valid_rfc9110_header_name,
     parse_webhook_signature_header,
     validate_content_encoding_values,
-    verify_webhook_signature_detailed,
+    validate_webhook_secret_environment_parity,
+    verify_webhook_signature_with_matched_secrets,
     webhook_error_to_response,
 )
 
@@ -942,7 +943,7 @@ class PaymosWebhookMiddleware:
         else:
             resolved_secret = self._webhook_secret  # type: ignore[assignment]
 
-        result = verify_webhook_signature_detailed(
+        result, matched_secrets = verify_webhook_signature_with_matched_secrets(
             raw_bytes,
             sig_header,
             resolved_secret,
@@ -958,13 +959,16 @@ class PaymosWebhookMiddleware:
                 await _send_webhook_error(scope, receive, send, WebhookVerificationError())
             return
 
-        # 6. Strictly decode UTF-8 JSON and validate Paymos webhook event envelope.
+        # 6. Strictly decode UTF-8 JSON, validate Paymos webhook event envelope, and
+        #    enforce explicit whsec_live_/whsec_test_ matched secret vs strict boolean
+        #    data.is_test parity strictly BEFORE replay_store.acquire() and downstream dispatch.
         try:
             event = decode_and_validate_payload(
                 raw_bytes,
                 require_known_event_type=self._require_known_event_type,
                 signature_timestamp=result.timestamp,
             )
+            validate_webhook_secret_environment_parity(event.data, matched_secrets)
         except WebhookError as exc:
             await _send_webhook_error(scope, receive, send, exc)
             return

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 from pathlib import Path
 from typing import Any
@@ -231,29 +233,20 @@ def test_vectors_05_to_20_ton_webhooks_direct_starlette_and_raw_asgi(
     assert len(received) == 16
     assert [e.event_id for e in received] == [v["event_id"] for v in ton["vectors"]]
 
-    # 3. Raw ASGI delivery of primary multi-v1 vector (vector 04)
+    # 3. Raw ASGI delivery of primary multi-v1 vector (vector 04) + R10-A5-07 explicit-prefix parity
     primary_vec = contract["vectors"]["webhook"]
 
     async def _run_raw_asgi() -> None:
-        captured: list[PaymosWebhookEvent] = []
-
-        async def downstream(scope: dict[str, Any], receive: Any, send: Any) -> None:
-            ev = scope["state"]["paymos_webhook_event"]
-            msg = await receive()
-            assert msg["body"] == primary_vec["raw_body"].encode("utf-8")
-            captured.append(ev)
-            await send({"type": "http.response.start", "status": 200, "headers": []})
-            await send({"type": "http.response.body", "body": b"ok", "more_body": False})
-
-        mw = PaymosWebhookMiddleware(
-            downstream,
+        # 3a. Raw vector 04 omits data.is_test under explicit whsec_test_ secret -> middleware fails closed 403
+        unverified_mw = PaymosWebhookMiddleware(
+            lambda s, r, snd: snd({"type": "http.response.start", "status": 200, "headers": []}),
             webhook_secret=primary_vec["secret"],
             paths=("/webhooks/paymos",),
             tolerance_seconds=primary_vec["tolerance_seconds"],
             now_provider=lambda: primary_vec["now"],
         )
-        raw_bytes = primary_vec["raw_body"].encode("utf-8")
-        scope = {
+        raw_v4_bytes = primary_vec["raw_body"].encode("utf-8")
+        v4_scope = {
             "type": "http",
             "asgi": {"version": "3.0"},
             "http_version": "1.1",
@@ -267,7 +260,67 @@ def test_vectors_05_to_20_ton_webhooks_direct_starlette_and_raw_asgi(
                 (b"x-webhook-signature", primary_vec["header"].encode("ascii")),
             ],
         }
-        chunks = [raw_bytes[:20], raw_bytes[20:]]
+        v4_sent: list[dict[str, Any]] = []
+        v4_done = False
+
+        async def v4_receive() -> dict[str, Any]:
+            nonlocal v4_done
+            if not v4_done:
+                v4_done = True
+                return {"type": "http.request", "body": raw_v4_bytes, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def v4_send(msg: dict[str, Any]) -> None:
+            v4_sent.append(msg)
+
+        await unverified_mw(v4_scope, v4_receive, v4_send)
+        assert v4_sent[0]["status"] == 403
+
+        # 3b. Same multi-v1 vector shape with matching strict boolean data.is_test=True -> 200 OK
+        payload_obj = json.loads(primary_vec["raw_body"])
+        payload_obj["data"]["is_test"] = True
+        aligned_raw = json.dumps(payload_obj, separators=(",", ":"))
+        aligned_bytes = aligned_raw.encode("utf-8")
+        ts = primary_vec["timestamp"]
+        sig = hmac.new(
+            primary_vec["secret"].encode("utf-8"),
+            f"{ts}.{aligned_raw}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        aligned_header = f"t={ts},v1={'0' * 64},v1={sig}"
+
+        captured: list[PaymosWebhookEvent] = []
+
+        async def downstream(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            ev = scope["state"]["paymos_webhook_event"]
+            msg = await receive()
+            assert msg["body"] == aligned_bytes
+            captured.append(ev)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+        mw = PaymosWebhookMiddleware(
+            downstream,
+            webhook_secret=primary_vec["secret"],
+            paths=("/webhooks/paymos",),
+            tolerance_seconds=primary_vec["tolerance_seconds"],
+            now_provider=lambda: primary_vec["now"],
+        )
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "https",
+            "path": "/webhooks/paymos",
+            "raw_path": b"/webhooks/paymos",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"x-webhook-signature", aligned_header.encode("ascii")),
+            ],
+        }
+        chunks = [aligned_bytes[:20], aligned_bytes[20:]]
         idx = 0
 
         async def receive() -> dict[str, Any]:
@@ -287,6 +340,7 @@ def test_vectors_05_to_20_ton_webhooks_direct_starlette_and_raw_asgi(
         assert sent[0]["status"] == 200
         assert len(captured) == 1
         assert captured[0].event_id == "evt_123"
+        assert captured[0].data["is_test"] is True
 
     asyncio.run(_run_raw_asgi())
 
